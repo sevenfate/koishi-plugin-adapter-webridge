@@ -144,8 +144,9 @@ test('适配器归档入口覆盖自发消息、过期消息及关闭 acceptMedi
     bot.config.acceptMedia = false
     bot.eventTimestamp = (WebridgeBot.prototype as any).eventTimestamp
     bot.dispatchArchiveEvent = (WebridgeBot.prototype as any).dispatchArchiveEvent
-    const seen = new Set()
-    bot.isDuplicate = (key: string) => { const duplicate = seen.has(key); seen.add(key); return duplicate }
+    bot.seen = new Map()
+    bot.inboundPending = new Set()
+    bot.remember = (WebridgeBot.prototype as any).remember
     bot.settleSelfEcho = () => {}
     bot.isStale = () => true
     bot.dispatchGroupMember = () => true

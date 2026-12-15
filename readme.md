@@ -34,7 +34,7 @@ npm install koishi-plugin-adapter-webridge
 也可以从 [GitHub Releases](https://github.com/sevenfate/koishi-plugin-adapter-webridge/releases) 下载安装包，再在 Koishi 应用目录执行：
 
 ```bash
-npm install /path/to/koishi-plugin-adapter-webridge-2.0.0.tgz
+npm install /path/to/koishi-plugin-adapter-webridge-1.2.1.tgz
 ```
 
 用 Yarn 管理的应用请使用对应的 `yarn add`，不要混用包管理器。

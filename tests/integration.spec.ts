@@ -1,30 +1,26 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createRequire } from 'node:module'
-import { createServer } from 'node:net'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { App, type Session } from '@koishijs/core'
-import server from '@koishijs/plugin-server'
 import sqlite from '@koishijs/plugin-database-sqlite'
 import { WebSocket } from 'ws'
 import * as source from '../src/index.js'
 import type { WebridgeBot } from '../src/bot.js'
+import { listenLocal } from './fixtures.js'
 
 const require = createRequire(import.meta.url)
 const adapter = process.env.WEBRIDGE_PACKAGE ? require(process.env.WEBRIDGE_PACKAGE) : source
 const unwrap = (value: any) => value.default ?? value
 async function fixture(database: boolean, enabled: boolean, existing?: string, filter: unknown = true, omitRoomNickname = false) {
   const dir = existing ?? await mkdtemp(join(tmpdir(), 'webridge-integrated-'))
-  const reserve = createServer()
-  await new Promise<void>(resolve => reserve.listen(0, '127.0.0.1', resolve))
-  const port = (reserve.address() as { port: number }).port
-  await new Promise<void>(resolve => reserve.close(() => resolve()))
   const app = new App()
-  const serverFork = app.plugin(unwrap(server), { host: '127.0.0.1', port })
+  const { serverFork, wsOrigin } = await listenLocal(app)
+  const address = `${wsOrigin}/test/fixture-secret`
   const databaseFork = database ? app.plugin(unwrap(sqlite), { path: join(dir, 'archive.db') }) : undefined
-  const adapterFork = app.plugin(adapter, { address: `ws://127.0.0.1:${port}/test/fixture-secret`, selfId: 'fixture',
+  const adapterFork = app.plugin(adapter, { address, selfId: 'fixture',
     archive: { enabled, autoRefresh: false, filter }, directoryTimeout: 100, acceptMedia: false })
   const messages: Session[] = []
   app.on('message', session => { messages.push(session) })
@@ -32,7 +28,7 @@ async function fixture(database: boolean, enabled: boolean, existing?: string, f
   const bot = app.bots[0] as unknown as WebridgeBot
   let queries = 0
   let roomNickname: string | undefined = omitRoomNickname ? undefined : '标准群昵称'
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/test/fixture-secret`)
+  const ws = new WebSocket(address)
   const wait = async (predicate: () => boolean) => {
     for (let i = 0; i < 200; i++) {
       if (predicate()) return
@@ -73,8 +69,45 @@ async function fixture(database: boolean, enabled: boolean, existing?: string, f
     assert.ok(dir.startsWith(join(tmpdir(), 'webridge-integrated-')))
     if (clean) await rm(dir, { recursive: true, force: true })
   }
-  return { app, bot, emit, messages, wait, close, dir, queries: () => queries, setRoomNickname(value: string | undefined) { roomNickname = value } }
+  return { app, bot, emit, messages, wait, close, dir, wsOrigin, queries: () => queries, setRoomNickname(value: string | undefined) { roomNickname = value } }
 }
+
+test('等候群名片时断线，旧查询不能派发消息或清理新队列；满载时可补发', async () => {
+  const f = await fixture(false, false)
+  const bot = f.bot as any
+  let release!: () => void
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  try {
+    const enrich = bot.directory.enrich.bind(bot.directory)
+    let started = false
+    bot.directory.enrich = () => { started = true; return waiting }
+    const submit = (id: string) => bot.onEvent({ type: 'event', event_name: 'message', event_id: id,
+      account_id: 'wxid_fixture', captured_at_ms: Date.now(), body: { message_id: id,
+        room_id: 'group@chatroom', chat_id: 'group@chatroom', is_group: true, sender_id: 'alice',
+        msg_type: 'text', content: '签到' } })
+    for (let i = 0; i < 257; i++) submit(`queued-${i}`)
+    await f.wait(() => started)
+    assert.equal(bot.inboundPending.size, 256)
+    const oldQueue = bot.inboundQueues.get('group@chatroom')
+    bot.cancelInbound()
+    assert.equal(bot.inboundPending.size, 0)
+    let resume!: () => void
+    const gate = new Promise<void>(resolve => { resume = resolve })
+    bot.directory.enrich = () => gate
+    submit('queued-0')
+    release()
+    await oldQueue
+    assert.equal(f.messages.length, 0)
+    assert.equal(bot.inboundPending.size, 1)
+    bot.directory.enrich = enrich
+    resume()
+    submit('queued-256')
+    submit('queued-0')
+    await bot.inboundQueues.get('group@chatroom')
+    assert.deepEqual(f.messages.map(s => s.messageId), ['queued-0', 'queued-256'])
+    assert.equal(bot.inboundPending.size, 0)
+  } finally { release(); await f.close() }
+})
 
 test('真实 Koishi 与 WebSocket：无数据库也能补齐群昵称，标准查询复用同群缓存', async () => {
   const f = await fixture(false, false)
@@ -136,7 +169,7 @@ test('内置归档保留独立过滤范围，范围外消息仍可正常获取�
 
 test('多个适配器各自归档，不会重复写入或跨机器人查询', async () => {
   const f = await fixture(true, true)
-  const fork = f.app.plugin(adapter, { address: 'ws://127.0.0.1:1/second/fixture-secret', selfId: 'second',
+  const fork = f.app.plugin(adapter, { address: `${f.wsOrigin}/second/fixture-secret`, selfId: 'second',
     archive: { enabled: true, autoRefresh: false } })
   try {
     await f.wait(() => f.app.bots.length === 2 && !!(f.app.bots[1] as unknown as WebridgeBot).archive)

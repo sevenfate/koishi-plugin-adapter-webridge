@@ -174,6 +174,17 @@ test('isTextMessageEvent 的各种边界', () => {
   assert.equal(isTextMessageEvent(textEvent({ body: {} })), false)
 })
 
+test('无 ID 的同毫秒消息区分引用、提及与 XML 正文，重发不改变键', () => {
+  const frame = textEvent({ event_id: undefined, body: { msg_type: 'app', msg_subtype: 'quote',
+    content_xml: '<title>点歌 晴天</title>', quote_msg_id: '1' } })
+  const key = dedupKey(frame)
+  assert.equal(dedupKey({ ...frame, ts_ms: 1234, enqueued_at_ms: 2345 }), key)
+  assert.ok(!key.includes('晴天'))
+  for (const extra of [{ quote_msg_id: '2' }, { at_user_list: ['wxid_bot'] }, { content_xml: '<title>签到</title>' }]) {
+    assert.notEqual(dedupKey({ ...frame, body: { ...frame.body, ...extra } }), key)
+  }
+})
+
 test('dedupKey 优先用 event_id', () => {
   assert.equal(dedupKey(textEvent({ event_id: 'msg:123' })), 'msg:123')
 })

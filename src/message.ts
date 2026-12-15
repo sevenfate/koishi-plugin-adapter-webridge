@@ -299,7 +299,7 @@ export class WebridgeMessageEncoder<C extends Context = Context> extends Message
    * - 否则在 `quoteOnReply` 打开时引用「触发这次回复的那条消息」，也就是微信里点「回复」的效果。
    *   用 satori 的通用字段 `session.messageId`，不另外造字段：入站时它来自事件的
    *   `message_id`，而设备要的 `quote_message_id` 正是同一个 ID（实测确认）。
-   * - 取的是 `options.session`（触发发送的那条入站会话），**不是 `this.session`**：
+   * - 自动引用取的是 `options.session`（触发发送的那条入站会话），**不是 `this.session`**：
    *   后者是基类在 `send()` 里现造的一条 `type='send'` 会话，只拷了 channel / guild，
    *   没有 `messageId`（这个坑踩过一次：读 `this.session.messageId` 永远是 undefined，
    *   表现为「开着 quoteOnReply 却不出引用」）。
@@ -309,7 +309,9 @@ export class WebridgeMessageEncoder<C extends Context = Context> extends Message
    * ⚠️ 引用有「最近缓存」限制：手机端只认它自己最近消息缓存里的 ID，引用太早的消息会失败。
    */
   private replyTarget(): string | undefined {
-    if (this.quoteMessageId) return this.quoteMessageId
+    // before-send 改写 session.content 时，Satori 会把开头的 quote 从消息链移到出站 session.quote。
+    const explicit = this.quoteMessageId || this.session?.quote?.id
+    if (explicit) return String(explicit)
     if (!this.bot.config.quoteOnReply) return undefined
     const messageId = this.options.session?.messageId
     return messageId ? String(messageId) : undefined

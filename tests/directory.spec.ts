@@ -88,6 +88,57 @@ test('缓存没有新成员时补查一次；确实不存在的成员不会每�
   assert.equal(calls, 2)
 })
 
+test('单查与消息补全命中后不再遍历其他成员，归档昵称不写回快照', async () => {
+  const raw = snapshot(), alice = raw.members[0]
+  delete alice.room_nick_name
+  let reads = 0, nick = '归档名片'
+  raw.members.unshift({ ...alice, get account_id() { reads++; return 'bob' } })
+  const directory = new WebridgeDirectory(async () => raw, () => 'account', 300000, 256,
+    async () => new Map([['alice', nick]]))
+  assert.equal((await directory.member(room, 'alice'))?.room_nick_name, nick)
+  reads = 0
+  nick = '新归档名片'
+  const s = session(); await directory.enrich(s, 100)
+  assert.equal(s.event.member.nick, nick)
+  assert.equal((await directory.member(room, 'alice'))?.room_nick_name, nick)
+  assert.equal(alice.room_nick_name, undefined)
+  assert.equal(reads, 0)
+})
+
+test('重复 ID 保留顺序且只改首项，退群删除全部，重新入群与强制刷新替换旧资料', async () => {
+  let raw = snapshot('首项')
+  raw.members.push(snapshot('次项').members[0])
+  const directory = new WebridgeDirectory(async () => raw, () => 'account')
+  const cached = await directory.snapshot(room)
+  assert.equal(await directory.member(room, 'alice'), cached.members[0])
+  const event = (event_name: string, body: object = {}) => ({ event_name, body: {
+    room_id: room, member_id: 'alice', create_time: 100, ...body,
+  } }) as EventFrame
+  directory.observe(event('group_member_nickname_change', { new_room_nick_name: '改名' }))
+  assert.deepEqual(cached.members.map(member => member.room_nick_name), ['改名', '次项'])
+  directory.observe(event('group_member_leave'))
+  assert.equal(cached.members.length, 0)
+  directory.observe(event('group_member_join', { member_nick_name: '重新入群' }))
+  assert.equal(cached.members.length, 1)
+  raw = snapshot('后台刷新')
+  const s = session(); await directory.enrich(s, 100)
+  assert.equal(s.event.member.nick, '重新入群')
+  assert.equal((await directory.member(room, 'alice'))?.room_nick_name, '后台刷新')
+  raw = snapshot('强制刷新')
+  await directory.snapshot(room, true)
+  assert.equal((await directory.member(room, 'alice'))?.room_nick_name, '强制刷新')
+})
+
+test('消息缺少成员时从补查的新快照查找，后续单查直接命中', async () => {
+  let calls = 0
+  const directory = new WebridgeDirectory(async () => ++calls === 1 ? { ...snapshot(), members: [] } : snapshot(), () => 'account')
+  await directory.snapshot(room)
+  const s = session(); await directory.enrich(s, 100)
+  assert.equal(s.event.member.nick, '群名片')
+  assert.equal((await directory.member(room, 'alice'))?.room_nick_name, '群名片')
+  assert.equal(calls, 2)
+})
+
 test('持久目录回退限时且换号后失效，明确空名片不查询旧值', async () => {
   const raw = snapshot(); delete raw.members[0].room_nick_name
   let account = 'first', finish!: (value: Map<string, string>) => void, lookups = 0

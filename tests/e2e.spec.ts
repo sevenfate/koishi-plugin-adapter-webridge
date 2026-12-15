@@ -13,17 +13,13 @@ import { WebSocket } from 'ws'
 // 用 `@koishijs/core` 而不是 `koishi`：后者在 ESM 下会走坏掉的 loader 入口。
 // 我们不需要 loader（那是用来读 `.koishi.yml` 的），只要 App 和 h。
 import { App, h } from '@koishijs/core'
-import server from '@koishijs/plugin-server'
 
 import * as webridge from '../src/index'
 import type { WebridgeInternal } from '../src/internal'
-import { contact } from './fixtures'
+import { contact, listenLocal } from './fixtures'
 
-const HOST = '127.0.0.1'
-const PORT = 16200
 const SECRET = 'sekrit'
 const PATH = '/webridge'
-const URL_OK = `ws://${HOST}:${PORT}${PATH}/${SECRET}`
 
 const DEVICE_ID = 'webridge_device_test-koishi'
 const SESSION_ID = 'sess_1775000000123_a1b2c3d4e5f6'
@@ -210,9 +206,10 @@ async function main() {
   const received: any[] = []
 
   const app = new App()
-  const serverFork = app.plugin(server, { host: HOST, port: PORT })
+  const { serverFork, port, wsOrigin } = await listenLocal(app)
+  const URL_OK = `${wsOrigin}${PATH}/${SECRET}`
   const adapterFork = app.plugin(webridge, {
-    address: `ws://${HOST}:${PORT}${PATH}/${SECRET}`,
+    address: URL_OK,
     selfId: 'test',
     commandTimeout: 5000,
     dropStaleEventSeconds: 120,
@@ -237,7 +234,7 @@ async function main() {
   try {
     // --- 0. 路径校验：错的路径应当被拒 ---
     {
-      const ws = await connect(`ws://${HOST}:${PORT}/nope`).catch(() => null)
+      const ws = await connect(`${wsOrigin}/nope`).catch(() => null)
       if (ws) {
         const closed = await new Promise<boolean>((resolve) => {
           ws.once('close', () => resolve(true))
@@ -285,7 +282,7 @@ async function main() {
       const callbackUrl = bot.callbackUrl()
       assert.match(
         callbackUrl,
-        new RegExp(`^ws://.+:${PORT}/webridge/${SECRET}$`),
+        new RegExp(`^ws://.+:${port}/webridge/${SECRET}$`),
         '应当拼出完整的 ws 地址（含端口、路径、secret）',
       )
       assert.equal(bot.internal.getCallbackUrl(), callbackUrl, 'internal 暴露的地址要一致')
@@ -337,6 +334,7 @@ async function main() {
     // 空 CDATA 不能制造假 @，真实 @ 的命令过滤规则仍应保留。
     {
       const commands = ['抽签', '签到', '解签'].map(name => app.command(name).action(() => `${name}已执行`))
+      commands.push(app.command('点歌 [...keywords:string]').action(({ session }, ...args) => `${session!.userId}:${args.join(' ')}`))
       const acknowledgeReply = async (command: any) => {
         const sent = new Promise<void>(resolve => {
           const off = app.on('send', () => { off(); resolve() })
@@ -371,6 +369,21 @@ async function main() {
         assert.equal(reply.args.content, '抽签已执行')
         await acknowledgeReply(reply)
         console.log('PASS 空 CDATA 下抽签、签到、解签均执行，真实 @ 规则保持有效')
+        for (const [user, song] of [['wxid_a', '晴天'], ['wxid_b', '周杰伦 稻香']]) {
+          const request = messageEvent({ event_id: `song:${user}`, body: {
+            sender_id: user, content: `@机器人\u2005点歌 ${song}`, at_user_list: [BOT_WXID],
+          } })
+          plugin.send(request)
+          plugin.send(request)
+          assert.equal((await waitForSession()).stripped.atSelf, true)
+          const result = await plugin.expectCommand()
+          assert.equal(result.args.receiver, GROUP_ID)
+          assert.equal(result.args.content, `${user}:${song}`)
+          await acknowledgeReply(result)
+        }
+        assert.equal(received.length, 0)
+        assert.equal(plugin.pendingCount, 0)
+        console.log('PASS 两人分别 @ 点歌，身份、群号与多词参数保留，重复帧不重复执行')
       } finally {
         for (const command of commands) command.dispose()
       }
@@ -558,6 +571,27 @@ async function main() {
       await sleep(300)
       assert.equal(received.length, 0, '重复事件应当被去重')
       console.log('PASS 重复 event_id 被去重')
+    }
+
+    // 无事件 ID、无消息 ID：并发指令分别派发，重放只处理一次。
+    {
+      const captured = nowMs()
+      const command = (sender_id: string, content: string) => messageEvent({
+        event_id: undefined, captured_at_ms: captured,
+        body: { message_id: undefined, sender_id, content, create_time: Math.floor(captured / 1000) },
+      })
+      const first = command('wxid_a', '签到')
+      plugin.send(first)
+      plugin.send(command('wxid_b', '签到'))
+      plugin.send({ ...first, enqueued_at_ms: captured + 100, ts_ms: captured + 100 })
+      plugin.send(command('wxid_a', '点歌 晴天'))
+      for (const [sender, text] of [['wxid_a', '签到'], ['wxid_b', '签到'], ['wxid_a', '点歌 晴天']]) {
+        const incoming = await waitForSession()
+        assert.equal(incoming.userId, sender)
+        assert.equal(incoming.channelId, GROUP_ID)
+        assert.equal(incoming.content, text)
+      }
+      console.log('PASS 无 ID 并发签到和点歌，补发去重')
     }
 
     // --- 9. 迟到事件被丢弃 ---
