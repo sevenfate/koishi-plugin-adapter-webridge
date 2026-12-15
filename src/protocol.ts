@@ -526,7 +526,7 @@ export const MENTION_ALL = 'notify@all'
 export const MENTION_ALL_TEXT = '@所有人'
 
 /** 服务端版本号，回在 `hello_ack` 里，插件会记进日志。与 package.json 的 version 保持一致。 */
-export const SERVER_VERSION = '1.2.1'
+export const SERVER_VERSION = '1.2.2'
 
 /**
  * 等 `command_result` 的默认超时（毫秒）。
@@ -628,6 +628,15 @@ export function isTextMessageEvent(frame: EventFrame): boolean {
   return inboundText(frame) !== null
 }
 
+/** 分发与归档共用。排除重发时变化的入队时间，日志键不暴露正文。 */
+export function anonymousMessageKey(account: unknown, captured: unknown, body: EventBody): string {
+  const identity = [account, captured, body.chat_id, body.room_id,
+    body.sender_id, body.member_id, body.create_time, body.msg_type, body.msg_subtype,
+    body.content || body.content_xml, body.quote_msg_id || body.quote_message_id, inboundMentions(body.at_user_list),
+    !!body.is_at, !!body.at_all]
+  return 'message:anon:' + createHash('sha256').update(JSON.stringify(identity)).digest('hex')
+}
+
 /**
  * 算出一个 `event` 帧的去重键。
  *
@@ -642,12 +651,7 @@ export function dedupKey(frame: EventFrame): string {
   if (frame?.event_id) return String(frame.event_id)
   const body: EventBody = frame?.body ?? {}
   if (frame?.event_name === EVENT_MESSAGE && !body.message_id) {
-    // 同一毫秒可能收到多人的指令。排除补发时变化的入队时间，避免在日志键中暴露正文。
-    const identity = [frame.account_id, frame.captured_at_ms, body.chat_id, body.room_id,
-      body.sender_id, body.member_id, body.create_time, body.msg_type, body.msg_subtype,
-      body.content || body.content_xml, body.quote_msg_id, inboundMentions(body.at_user_list),
-      !!body.is_at, !!body.at_all]
-    return 'message:anon:' + createHash('sha256').update(JSON.stringify(identity)).digest('hex')
+    return anonymousMessageKey(frame.account_id, frame.captured_at_ms, body)
   }
   return [
     frame?.event_name,

@@ -1,7 +1,7 @@
 import type { Context, Session, Bot } from '@koishijs/core'
 import type { Config } from './index.js'
 import { defineArchiveModels, type Scope, type GroupRow, type MemberRow } from './schema.js'
-import { messageRow, eventRow, rawOf, scopeOf, object, string, occurredAt } from './normalize.js'
+import { messageRow, eventRow, rawOf, scopeOf, object, string, occurredAt, recordId, sameLegacyMessage } from './normalize.js'
 import { DirectoryRefresh, DEFAULT_SYNC_OPTIONS } from './sync.js'
 
 declare module '@koishijs/core' {
@@ -107,9 +107,9 @@ export class ArchiveService {
 
   private async insertOnce(table: 'wechat.archive.message' | 'wechat.archive.event', row: any) {
     // 唯一键负责重启/多实例去重；失败后核对，兼容提交成功但回执丢失。
-    if ((await this.ctx.database.get(table, { id: row.id })).length) return
+    if ((await this.ctx.database.get(table, { id: row.id }, ['id'])).length) return
     try { await this.ctx.database.create(table, row) }
-    catch (error) { if (!(await this.ctx.database.get(table, { id: row.id })).length) throw error }
+    catch (error) { if (!(await this.ctx.database.get(table, { id: row.id }, ['id'])).length) throw error }
   }
 
   private async record(session: Session, receivedAt: Date) {
@@ -118,7 +118,29 @@ export class ArchiveService {
     const event = eventRow(session, receivedAt)
     if (!message && !event) return
     await this.mutate(scope, async () => {
-      if (message) await this.insertOnce('wechat.archive.message', message)
+      const sender = message?.senderId ? (await this.ctx.database.get('wechat.archive.member',
+        { ...scope, userId: message.senderId }, ['nickname', 'roomNickname', 'membership', 'updatedAt']))[0] : undefined
+      if (message) {
+        if (!message.messageId && !message.eventId) {
+          const legacyId = recordId(scope, 'message', raw, true)
+          const [old] = await this.ctx.database.get('wechat.archive.message', { ...scope, id: legacyId })
+          if (old && sameLegacyMessage(old, message)) return
+        }
+        // 仅在写入时固定可用的显示名。避免用后来更新的群名片解释补发的旧消息。
+        if (message.senderName && message.senderName !== message.senderId) {
+          message.metadata.senderNameSource = 'message'
+        } else if (session.guildId && sender && sender.membership !== 'LEFT'
+          && sender.updatedAt && date(sender.updatedAt) <= date(message.occurredAt)) {
+          const room = string(sender.roomNickname).trim()
+          const nick = string(sender.nickname).trim()
+          if (room || nick) {
+            message.senderName = room || nick
+            message.metadata.senderNameSource = room ? 'roomNickname' : 'nickname'
+            message.metadata.senderProfileAt = sender.updatedAt.toISOString()
+          }
+        }
+        await this.insertOnce('wechat.archive.message', message)
+      }
       if (event) await this.insertOnce('wechat.archive.event', event)
       const at = occurredAt(raw, receivedAt)
       if (session.guildId) {
@@ -132,8 +154,7 @@ export class ArchiveService {
         const patch: Partial<MemberRow> = { updatedAt: at }
         if (message) {
           // 消息只补空缺资料，不把设备显示名误当作群名片或昵称更新事件。
-          const [old] = await this.ctx.database.get('wechat.archive.member', { ...scope, userId })
-          if (old) return
+          if (sender) return
           if (message.senderName && message.senderName !== userId) patch.nickname = message.senderName
         }
         if (event) {
@@ -299,13 +320,24 @@ export class ArchiveService {
   async member(session: Session, userId: string) {
     return (await this.ctx.database.get('wechat.archive.member', { ...this.access(session), userId }))[0]
   }
-  async messages(session: Session, limit = 50, before?: { occurredAt: Date; id: string }) {
+  async messages(session: Session, limit = 50, before?: { occurredAt: Date; receivedAt?: Date; id: string }) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error('查询条数应在 1 至 200 之间')
+    const scope = this.access(session)
+    let receivedAt = before?.receivedAt
+    if (before && !receivedAt) {
+      // 兼容仅传 occurredAt/id 的旧调用者。锚点已清理时不静默跳过同秒记录。
+      const [anchor] = await this.ctx.database.get('wechat.archive.message',
+        { ...scope, id: before.id, occurredAt: before.occurredAt }, ['receivedAt'])
+      if (!anchor?.receivedAt) throw new Error('归档分页游标已失效，请重新查询')
+      receivedAt = anchor.receivedAt
+    }
     return this.ctx.database.get('wechat.archive.message', {
-      ...this.access(session), ...(before ? { $or: [
-        { occurredAt: { $lt: before.occurredAt } }, { occurredAt: before.occurredAt, id: { $lt: before.id } },
+      ...scope, ...(before && receivedAt ? { $or: [
+        { occurredAt: { $lt: before.occurredAt } },
+        { occurredAt: before.occurredAt, receivedAt: { $lt: receivedAt } },
+        { occurredAt: before.occurredAt, receivedAt, id: { $lt: before.id } },
       ] } : {}),
-    }, { sort: { occurredAt: 'desc', id: 'desc' }, limit })
+    }, { sort: { occurredAt: 'desc', receivedAt: 'desc', id: 'desc' }, limit })
   }
 
   async events(session: Session, limit = 50) {

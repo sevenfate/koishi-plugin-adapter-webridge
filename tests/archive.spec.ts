@@ -7,6 +7,7 @@ import { App, Bot, type Context, type Session } from '@koishijs/core'
 import sqlite from '@koishijs/plugin-database-sqlite'
 import pg from '@koishijs/plugin-database-postgres'
 import * as archive from '../src/archive/index.js'
+import { messageRow, rawOf, recordId, scopeOf } from '../src/archive/normalize.js'
 import { WebridgeBot } from '../src/bot.js'
 
 class TestBot extends Bot<Context> {
@@ -91,6 +92,71 @@ test('真实 Koishi 事件：去重、账号/群/私聊隔离、过滤器、正�
     await f.fork.dispose()
     f.emit(f.session({ message_id: 'after-dispose' }))
     assert.equal((await f.app.database.get('wechat.archive.message', {})).length, 4)
+  } finally { await f.close() }
+})
+
+test('无 ID 消息区分引用和提及，兼容旧版主键，补发不重复入库', async () => {
+  const f = await fixture()
+  try {
+    const raw = { message_id: undefined, content: undefined, content_xml: '<title>签到</title>',
+      msg_type: 'app', msg_subtype: 'quote', captured_at_ms: 100, quote_msg_id: 'a' }
+    const s = f.session(raw)
+    const original = messageRow(s, 1000)!
+    original.id = recordId(scopeOf(s)!, 'message', rawOf(s), true)
+    await f.app.database.create('wechat.archive.message', original)
+    f.emit(s)
+    f.emit(f.session({ ...raw, quote_msg_id: 'b' }))
+    f.emit(f.session({ ...raw, quote_msg_id: 'b', enqueued_at_ms: 300 }))
+    f.emit(f.session({ ...raw, at_user_list: ['wxid_test'] }))
+    await f.service.flush()
+    const rows = await f.service.messages(s)
+    assert.equal(rows.length, 3)
+    assert.equal(rows.filter(row => row.quoteId === 'b').length, 1)
+    assert.ok(rows.some(row => row.id === original.id))
+    assert.ok(rows.every(row => row.content === raw.content_xml))
+  } finally { await f.close() }
+})
+
+test('昵称按发言时可用的同群资料固定，晚到消息和私聊不套用群名片', async () => {
+  const f = await fixture()
+  try {
+    const s = f.session()
+    await f.service.syncGroup(s)
+    const send = (id: string, time: number, channel?: string) => {
+      const item = f.session({ message_id: id, create_time: time }, f.bot, channel)
+      item.event.user = { id: 'alice' }
+      f.emit(item)
+    }
+    const now = Date.now() + 1000
+    send('first', now)
+    send('old', now - 100000)
+    send('private', now, 'private')
+    await f.service.flush()
+    await f.app.database.set('wechat.archive.member', { userId: 'alice' }, { roomNickname: '' })
+    send('second', now + 1000)
+    await f.service.flush()
+    const rows = await f.service.messages(s)
+    assert.deepEqual(rows.map(row => [row.messageId, row.senderName]), [['second', '原昵称'], ['first', '群名片'], ['old', '']])
+    assert.equal(rows[1].metadata.senderNameSource, 'roomNickname')
+    assert.equal(rows[0].metadata.senderNameSource, 'nickname')
+    assert.equal((await f.service.messages(f.session({}, f.bot, 'private')))[0].senderName, '')
+  } finally { await f.close() }
+})
+
+test('同秒消息按接收时间倒序，毫秒相同按主键兜底，兼容两种翻页游标', async () => {
+  const f = await fixture()
+  try {
+    const s = f.session()
+    for (const [id, time] of [['c', 1], ['b', 2], ['a', 2]] as const) {
+      await f.app.database.create('wechat.archive.message', { ...messageRow(s, 1000, new Date(1700000000000 + time))!, id })
+    }
+    const [first] = await f.service.messages(s, 1)
+    assert.equal(first.id, 'b')
+    const [second] = await f.service.messages(s, 1, { id: first.id, occurredAt: first.occurredAt })
+    assert.equal(second.id, 'a')
+    await f.app.database.remove('wechat.archive.message', { id: second.id })
+    assert.deepEqual((await f.service.messages(s, 2, second)).map(row => row.id), ['c'])
+    await assert.rejects(f.service.messages(s, 1, { id: second.id, occurredAt: second.occurredAt }), /游标/)
   } finally { await f.close() }
 })
 

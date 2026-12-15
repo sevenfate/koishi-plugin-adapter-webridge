@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { anonymousMessageKey, inboundMentions } from '../protocol.js'
 import type { Session } from '@koishijs/core'
 import type { Scope, MessageRow, EventRow } from './schema.js'
 
@@ -56,18 +57,29 @@ export function metadata(raw: Raw): Raw {
   return result
 }
 
-export function recordId(scope: Scope, kind: string, raw: Raw): string {
+export function recordId(scope: Scope, kind: string, raw: Raw, legacy = false): string {
   // 微信消息 ID 可能是数字类型；全程字符串化，避免额外数值运算丢精度。
   const stable = raw.message_id ? ['message', String(raw.message_id)]
     : raw.event_id ? ['event', String(raw.event_id)]
+    : kind === 'message' && !legacy ? ['anonymous-v2', anonymousMessageKey(raw.account_id, raw.captured_at_ms, raw)]
     : ['fallback', raw.create_time ?? '', raw.sender_id ?? raw.member_id ?? '', raw.content ?? '', raw.old_room_nick_name ?? '', raw.new_room_nick_name ?? '']
   return createHash('sha256').update(JSON.stringify([scope.platform, scope.accountId, scope.channelId, kind, ...stable])).digest('hex')
+}
+
+/** 老版无 ID 主键不含引用和提及。只有存下的证据吻合时才跳过跨版本重放。 */
+export function sameLegacyMessage(old: MessageRow, current: MessageRow) {
+  const mentions = (row: MessageRow) => JSON.stringify([
+    inboundMentions(row.metadata?.at_user_list), !!row.metadata?.is_at, !!row.metadata?.at_all,
+  ])
+  return !old.messageId && !old.eventId && old.senderId === current.senderId
+    && old.type === current.type && old.subtype === current.subtype && old.quoteId === current.quoteId
+    && !old.truncated && !current.truncated && old.content === current.content && mentions(old) === mentions(current)
 }
 
 export function messageRow(session: Session, maxContentLength: number, receivedAt = new Date()): MessageRow | undefined {
   const scope = scopeOf(session), raw = rawOf(session)
   if (!scope || raw.event_name !== 'message') return
-  const original = typeof raw.content === 'string' ? raw.content : string(raw.content_xml, 2_000_000)
+  const original = typeof raw.content === 'string' && raw.content ? raw.content : string(raw.content_xml, 2_000_000)
   // 媒体 XML 中的解密密钥不属于聊天正文，归档时移除其值。
   const source = original.replace(/\b(aeskey|cdnthumbaeskey)\s*=\s*(["'])[^"']*\2/gi, '$1="[redacted]"')
     .replace(/<(aeskey|cdnthumbaeskey)>[\s\S]*?<\/\1>/gi, '<$1>[redacted]</$1>')
