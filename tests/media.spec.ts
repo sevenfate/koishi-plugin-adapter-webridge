@@ -1,18 +1,17 @@
 import assert from 'node:assert/strict'
 import { App, h } from '@koishijs/core'
-import server from '@koishijs/plugin-server'
+import { listenLocal } from './fixtures.js'
 import { WebSocket } from 'ws'
 import * as webridge from '../src/index.js'
 import { imageMime } from '../src/media.js'
 import { createHash } from 'node:crypto'
 import { encode } from 'silk-wasm'
 
-const origin = 'http://127.0.0.1:16201'
-const address = `${origin.replace('http:', 'ws:')}/webridge/media-test-secret`
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 const app = new App()
-const serverFork = app.plugin(server, { host: '127.0.0.1', port: 16201 })
+const { serverFork, origin, wsOrigin } = await listenLocal(app)
+const address = `${wsOrigin}/webridge/media-test-secret`
 const fork = app.plugin(webridge, { address, selfId: 'media-test', inboundMediaTimeout: 1000, inboundMediaMaxBytes: 1024 })
 const sessions: any[] = []
 const commands: any[] = []
@@ -215,9 +214,9 @@ try {
   console.log('PASS 拒绝跨命令、跨账号、类型不符、摘要不符和大小不符的回传')
 
   const sibling = app.plugin(webridge.WebridgeBot as any, {
-    address: `${origin.replace('http:', 'ws:')}/webridge/sibling-secret`, selfId: 'sibling', inboundMediaTimeout: 1000,
+    address: `${wsOrigin}/webridge/sibling-secret`, selfId: 'sibling', inboundMediaTimeout: 1000,
   })
-  const other = new WebSocket(`${origin.replace('http:', 'ws:')}/webridge/sibling-secret`)
+  const other = new WebSocket(`${wsOrigin}/webridge/sibling-secret`)
   const otherCommands: any[] = []
   try {
     await new Promise<void>((resolve, reject) => { other.once('open', resolve); other.once('error', reject) })
@@ -262,12 +261,23 @@ try {
   }
   assert.equal(commands.length, 0)
 
+  const archived: string[] = []
+  app.on('webridge/archive-event', session => { archived.push(session.webridge.event_id) })
   send('image', 'before-disconnect')
   const stale = await next<any>(commands)
+  send('text', 'queued-checkin', 'wxid_user', { content: '签到' })
+  send('text', 'delivered', 'wxid_other')
+  assert.equal((await next<any>(sessions)).content, 'delivered')
+  assert.ok(archived.includes('event-queued-checkin'))
   socket.close()
   await new Promise<void>(resolve => socket.once('close', resolve))
   await connect()
+  send('text', 'delivered', 'wxid_other')
+  send('text', 'queued-checkin', 'wxid_user', { content: '签到' })
+  send('text', 'queued-checkin', 'wxid_user', { content: '签到' })
   send('text', 'new-connection')
+  assert.equal((await next<any>(sessions)).content, '签到', '断线前尚未派发的指令允许设备补发一次')
+  assert.equal(archived.filter(id => id === 'event-queued-checkin').length, 1, '重试不能重复归档')
   assert.equal((await next<any>(sessions)).content, 'new-connection', '旧连接图片不能污染新会话')
   assert.equal((await upload(stale.args.upload_url)).status, 404)
   console.log('PASS 不支持媒体明确降级；断线取消、重连与旧令牌隔离')

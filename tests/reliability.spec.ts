@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { h, Session } from '@satorijs/core'
 import { WebridgeBot } from '../src/bot.js'
 
 const friend: any = Object.create(WebridgeBot.prototype)
@@ -74,3 +75,39 @@ echo.settleSelfEcho(selfEcho('同样的回复', 'ambiguous'))
 assert.equal(await duplicateA.wait(), undefined)
 assert.equal(await duplicateB.wait(), undefined)
 console.log('PASS 普通回推拒绝后缀误匹配；同一引用目标的乱序回复按正文正确认领；超时及取消清理')
+
+// 使用 Satori 的真实 content 访问器。插件改写正文时，开头的 quote 会被移到出站 session.quote。
+const outbound: any = Object.create(WebridgeBot.prototype)
+outbound.config = { echoTimeout: 0, quoteOnReply: true }
+outbound.echoWaiters = []
+const app = {
+  get() {}, emit() {},
+  logger: () => ({ info() {}, error() {} }),
+  serial(session: Session, event: string) {
+    assert.equal(event, 'before-send')
+    session.content = session.content!.replace('原文', '改写')
+  },
+}
+Object.defineProperty(outbound, 'ctx', { value: app })
+outbound.session = (event = {}) => Object.assign(Object.create(Session.prototype), { event, app })
+const incoming = outbound.session({ message: { id: 'trigger', quote: { id: 'older' } } })
+const explicit = '7307587870543245070'
+let sentArgs: Record<string, unknown> = {}
+outbound.sendCommand = async (command: string, args: Record<string, unknown>) => {
+  assert.equal(command, 'send_message')
+  sentArgs = args
+  outbound.settleSelfEcho(selfEcho('改写', 'reply', explicit))
+  return { ok: true }
+}
+for (const enabled of [true, false]) {
+  outbound.config.quoteOnReply = enabled
+  const ids = await outbound.sendMessage('123@chatroom', [h.quote(explicit), h.at('wxid_a'), h.text('原文')],
+    undefined, { session: incoming })
+  assert.equal(sentArgs.quote_message_id, explicit)
+  assert.equal(sentArgs.content, '改写')
+  assert.deepEqual(sentArgs.mention_user_list, ['wxid_a'])
+  assert.deepEqual(ids, ['reply'])
+  await outbound.sendMessage('123@chatroom', '原文', undefined, { session: incoming })
+  assert.equal(sentArgs.quote_message_id, enabled ? 'trigger' : undefined)
+}
+console.log('PASS before-send 改写正文保留显式引用、@ 和回推 ID，入站引用不串入回复')

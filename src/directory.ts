@@ -16,6 +16,7 @@ interface Entry {
 /** 每个机器人独享的有界通讯录；不依赖数据库，也不保存聊天内容。 */
 export class WebridgeDirectory {
   private entries = new Map<string, Entry>()
+  private readonly memberIndexes = new WeakMap<RoomMembersResult, Map<string, ContactSummary>>()
   private generation = 0
   constructor(
     private readonly query: (guildId: string) => Promise<RoomMembersResult>,
@@ -26,6 +27,20 @@ export class WebridgeDirectory {
   ) {}
 
   clear() { this.generation++; this.entries.clear() }
+
+  /** 按快照惰性建索引，刷新时新旧查询各用自己的版本。重复 ID 与原先的 find 一样取首项。 */
+  private memberIndex(raw: RoomMembersResult) {
+    let index = this.memberIndexes.get(raw)
+    if (!index) {
+      index = new Map<string, ContactSummary>()
+      for (const member of raw.members) {
+        const id = member.account_id
+        if (!index.has(id)) index.set(id, member)
+      }
+      this.memberIndexes.set(raw, index)
+    }
+    return index
+  }
 
   private entry(guildId: string): Entry {
     if (!guildId.endsWith('@chatroom')) throw new Error('需要有效的群 ID')
@@ -67,14 +82,14 @@ export class WebridgeDirectory {
 
   async member(guildId: string, userId: string) {
     const existing = this.entries.get(guildId)?.snapshot
-    let raw = await this.snapshot(guildId)
+    const raw = await this.snapshot(guildId)
     const entry = this.entry(guildId)
-    if (existing === raw && !raw.members.some(member => member.account_id === userId) && entry.missingRetryAt <= Date.now()) {
+    let found = this.memberIndex(raw).get(userId)
+    if (existing === raw && !found && entry.missingRetryAt <= Date.now()) {
       entry.missingRetryAt = Date.now() + 10000
       entry.expires = 0
-      raw = await this.snapshot(guildId)
+      found = this.memberIndex(await this.snapshot(guildId)).get(userId)
     }
-    const found = raw.members.find(member => member.account_id === userId)
     return found && (await this.complete([found], guildId, userId))[0]
   }
 
@@ -113,14 +128,20 @@ export class WebridgeDirectory {
     entry.revision++
     entry.expires = 0
     entry.retryAt = 0
-    const members = entry.snapshot?.members
-    if (!members) return
+    const raw = entry.snapshot
+    if (!raw) return
     if (frame.event_name === 'group_member_leave') {
-      entry.snapshot!.members = members.filter(member => member.account_id !== userId)
+      raw.members = raw.members.filter(member => member.account_id !== userId)
+      this.memberIndexes.get(raw)?.delete(userId)
       return
     }
-    let member = members.find(member => member.account_id === userId)
-    if (!member) { member = { account_id: userId } as ContactSummary; members.push(member) }
+    const index = this.memberIndex(raw)
+    let member = index.get(userId)
+    if (!member) {
+      member = { account_id: userId } as ContactSummary
+      raw.members.push(member)
+      index.set(userId, member)
+    }
     if (typeof frame.body.member_nick_name === 'string') member.nick_name = frame.body.member_nick_name
     // 入退群事件的 room_nick_name 属于群对象，只有明确改名事件能更新成员群昵称。
     if (frame.event_name === 'group_member_nickname_change' && typeof frame.body.new_room_nick_name === 'string') {
@@ -136,7 +157,8 @@ export class WebridgeDirectory {
     try {
       const entry = this.entry(session.guildId)
       let raw = entry.snapshot
-      if (raw && !raw.members.some(member => member.account_id === session.userId) && entry.missingRetryAt <= Date.now()) {
+      let contact = raw && session.userId ? this.memberIndex(raw).get(session.userId) : undefined
+      if (raw && !contact && entry.missingRetryAt <= Date.now()) {
         entry.missingRetryAt = Date.now() + 10000
         entry.expires = 0
         raw = undefined
@@ -148,12 +170,12 @@ export class WebridgeDirectory {
           this.snapshot(session.guildId),
           new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), timeout) }),
         ])
+        if (raw && session.userId) contact = this.memberIndex(raw).get(session.userId)
       }
       if (!raw || generation !== this.generation || account !== this.account()) return
       const guild = roomToGuild(raw, session.guildId)
       session.event.guild = { ...session.event.guild, ...guild }
       session.event.channel = { ...session.event.channel!, name: guild.name }
-      const contact = raw.members.find(member => member.account_id === session.userId)
       if (!contact) return
       const [completed] = await this.complete([contact], session.guildId, session.userId, Math.max(0, timeout - (Date.now() - started)))
       if (generation !== this.generation || account !== this.account()) return

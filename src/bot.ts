@@ -335,7 +335,7 @@ export class WebridgeBot<
   private socket?: WebSocket
   private mediaReceiver?: InboundMediaReceiver
   private inboundQueues = new Map<string, Promise<void>>()
-  private inboundQueued = 0
+  private inboundPending = new Set<string>()
   private inboundGeneration = 0
   private handshakes = new WeakSet<WebSocket>()
   private handshakeTimers = new Map<WebSocket, NodeJS.Timeout>()
@@ -383,9 +383,8 @@ export class WebridgeBot<
    */
   private friendRequests = new Map<string, Record<string, unknown>>()
 
-  /** 事件去重。用 Set 判重 + 数组维护淘汰顺序。 */
-  private seen = new Set<string>()
-  private seenOrder: string[] = []
+  /** 已归档事件。retry 只允许重试业务派发，不能再次广播归档。 */
+  private seen = new Map<string, 'done' | 'retry'>()
 
   /**
    * 等待「设备回推自己刚发出的那条消息」的登记（见 `waitForSelfEcho()`）。
@@ -730,7 +729,6 @@ export class WebridgeBot<
     this.socket = socket
     if (this.deviceAccountId && this.deviceAccountId !== frame.account_id) {
       this.seen.clear()
-      this.seenOrder = []
       this.friendRequests.clear()
     }
     // 记下设备真实 wxid：入站 @ 判定要用它把机器人自己从 at_user_list 里认出来。
@@ -792,13 +790,15 @@ export class WebridgeBot<
     // 顺序不能换：先去重，再分流，最后才判新鲜度。
     // 协议保证事件会重复（连接抖动、重连补发），不先去掉会在群里刷屏。
     const key = dedupKey(frame)
-    if (this.isDuplicate(key)) {
+    const previous = this.seen.get(key)
+    if (previous === 'done' || this.inboundPending.has(key)) {
       logger.debug('重复事件已忽略 key=%s', key)
       return
     }
 
     // 归档先于自发消息、时效和媒体过滤；只广播独立事件，不触发业务回复。
-    this.dispatchArchiveEvent(frame)
+    this.remember(key, 'done')
+    if (!previous) this.dispatchArchiveEvent(frame)
     if (GROUP_MEMBER_EVENT_MAP[frame.event_name]) this.directory?.observe(frame)
 
     // 设备会把机器人自己发出去的消息也回推一遍（sender_id 等于机器人自己的
@@ -863,6 +863,7 @@ export class WebridgeBot<
     const text = rawText === null ? '' : stripLeadingMentions(rawText)
     const mediaLabels = media.map((kind) => MEDIA_LABELS[kind])
 
+    const generation = this.inboundGeneration
     const dispatch = async (contents: InboundMediaContent[]) => {
       const session = this.buildSession(frame, text, media, contents)
       if (!session) return
@@ -870,7 +871,8 @@ export class WebridgeBot<
       const { body: frameBody, ...frameFields } = frame
       session.setInternal(WEBRIDGE_INTERNAL_TYPE, { ...frameFields, ...frameBody, media: contents })
       if (this.directory) await this.directory.enrich(session, this.config.directoryTimeout ?? 1000)
-      if (frame.account_id && frame.account_id !== this.deviceAccountId) return
+      if (generation !== this.inboundGeneration || (frame.account_id && frame.account_id !== this.deviceAccountId)) return
+      if (this.inboundPending.delete(key)) this.remember(key, 'done')
       logger.info('收到消息 %s', inboundMessageLabel(frame, text, mediaLabels))
       this.dispatch(session)
     }
@@ -879,9 +881,13 @@ export class WebridgeBot<
     // 同会话后续文字必须等图片取件完毕；命令回执仍直接处理，避免等待自己的回执而死锁。
     const retrievable = ['image', 'voice', 'video', 'file', 'emoji']
     if (!media.some(kind => retrievable.includes(kind)) && !this.inboundQueues.has(channelId) && !this.directory) { void dispatch(contents); return }
-    if (this.inboundQueued >= 256) { logger.warn('入站媒体队列已满，忽略新消息'); return }
-    const generation = this.inboundGeneration
-    this.inboundQueued++
+    if (this.inboundPending.size >= 256) {
+      this.remember(key, 'retry')
+      logger.warn('入站队列已满，跳过本次派发，允许设备补发')
+      return
+    }
+    this.seen.delete(key)
+    this.inboundPending.add(key)
     const task = (this.inboundQueues.get(channelId) ?? Promise.resolve()).then(async () => {
       if (generation !== this.inboundGeneration) return
       for (let index = 0; index < media.length; index++) {
@@ -898,8 +904,9 @@ export class WebridgeBot<
         }
       }
       if (generation === this.inboundGeneration) await dispatch(contents)
-    }).catch(() => { logger.warn('入站媒体处理失败') }).finally(() => {
-      this.inboundQueued--
+    }).catch(() => { logger.warn('入站消息处理失败') }).finally(() => {
+      if (generation !== this.inboundGeneration) return
+      if (this.inboundPending.delete(key)) this.remember(key, 'retry')
       if (this.inboundQueues.get(channelId) === task) this.inboundQueues.delete(channelId)
     })
     this.inboundQueues.set(channelId, task)
@@ -907,6 +914,8 @@ export class WebridgeBot<
 
   private cancelInbound(): void {
     this.inboundGeneration++
+    for (const key of this.inboundPending) this.remember(key, 'retry')
+    this.inboundPending.clear()
     this.inboundQueues.clear()
     this.mediaReceiver?.cancel()
   }
@@ -1106,14 +1115,9 @@ export class WebridgeBot<
     )
   }
 
-  private isDuplicate(key: string): boolean {
-    if (this.seen.has(key)) return true
-    this.seen.add(key)
-    this.seenOrder.push(key)
-    while (this.seenOrder.length > DEDUP_CACHE_SIZE) {
-      this.seen.delete(this.seenOrder.shift()!)
-    }
-    return false
+  private remember(key: string, state: 'done' | 'retry'): void {
+    this.seen.set(key, state)
+    if (this.seen.size > DEDUP_CACHE_SIZE) this.seen.delete(this.seen.keys().next().value!)
   }
 
   private isStale(frame: EventFrame, key: string): boolean {

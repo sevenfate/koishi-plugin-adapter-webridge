@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { App } from '@koishijs/core'
-import server from '@koishijs/plugin-server'
+import { listenLocal } from './fixtures.js'
 import { WebSocket } from 'ws'
 import * as webridge from '../src/index.js'
 
-const address = 'ws://127.0.0.1:16202/webridge/native-test-secret'
 const app = new App()
-const serverFork = app.plugin(server, { host: '127.0.0.1', port: 16202 })
+const { serverFork, wsOrigin } = await listenLocal(app)
+const address = `${wsOrigin}/webridge/native-test-secret`
 const fork = app.plugin(webridge, { address, selfId: 'native-test' })
 const commands: any[] = [], events: any[] = []
 app.on('webridge/moments-result', event => { events.push(event) })
